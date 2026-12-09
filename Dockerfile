@@ -1,8 +1,9 @@
-# syntax=docker/dockerfile:1.7
-
 # ---------- Web build ----------
 FROM node:22-bookworm-slim AS web
 WORKDIR /web
+
+# 使用国内 npm 镜像加速
+RUN npm config set registry https://registry.npmmirror.com
 
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -11,11 +12,22 @@ COPY frontend/ ./
 RUN npm run build
 
 # ---------- Rust build ----------
+# 构建阶段仍用 rust:1-bookworm 保证完整工具链，不影响最终镜像体积
 FROM rust:1-bookworm AS backend
 WORKDIR /src
 
+# 配置 Cargo 使用清华 crates.io 镜像
+RUN mkdir -p ~/.cargo \
+    && cat > ~/.cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = "tuna"
+
+[source.tuna]
+registry = "https://mirrors.tuna.tsinghua.edu.cn/crates.io-index"
+EOF
+
 COPY Cargo.toml Cargo.lock ./
-# Build dependencies in their own layer so app-only changes stay fast.
+# 预构建依赖，保持缓存层
 RUN mkdir src \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release --locked \
@@ -25,7 +37,14 @@ COPY src ./src
 RUN cargo build --release --locked
 
 # ---------- Runtime ----------
+# 运行阶段改用 debian:bookworm-slim（比完整 debian 小很多），并换清华 APT 源
 FROM debian:bookworm-slim AS runtime
+
+# Debian 12 slim 使用 DEB822 格式源文件，替换为清华源
+RUN sed -i \
+    -e 's|http://deb.debian.org/debian|https://mirrors.tuna.tsinghua.edu.cn/debian|g' \
+    -e 's|http://security.debian.org/debian-security|https://mirrors.tuna.tsinghua.edu.cn/debian-security|g' \
+    /etc/apt/sources.list.d/debian.sources
 
 ENV DEBIAN_FRONTEND=noninteractive \
     MEDIAEND_MUSIC_DIR=/music \
@@ -40,6 +59,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MALLOC_ARENA_MAX=2 \
     LANG=C.UTF-8
 
+# 安装运行时必需包；ffmpeg 较大但无法避免（转码依赖）
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
